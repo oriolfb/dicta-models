@@ -1,0 +1,98 @@
+name: Converteix el model català (3CatParla) a ggml
+
+# El model projecte-aina/whisper-large-v3-ca-3catparla només es publica en
+# format PyTorch/Transformers, que whisper.cpp no pot carregar. Aquest workflow
+# el converteix a ggml, el quantitza (q5_0 i q8_0) i puja els fitxers .bin a la
+# release "models-v1" d'aquest mateix repositori (públic), des d'on l'app
+# Dicta els descarrega sense autenticació.
+#
+# A diferència del workflow equivalent a oriolfb/dicta, aquest publica a la
+# seva pròpia release amb el GITHUB_TOKEN per defecte (permissions:
+# contents: write), sense necessitat de cap PAT.
+#
+# Executa'l manualment des de la pestanya "Actions" (workflow_dispatch).
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag de la release on publicar els models"
+        default: "models-v1"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (per pujar la release)
+        uses: actions/checkout@v4
+
+      - name: Allibera espai de disc
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Instal·la Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instal·la dependències de Python
+        run: |
+          python -m pip install --upgrade pip
+          # transformers exigeix torch >= 2.6 per carregar fitxers .bin amb
+          # torch.load (el model només es publica en format PyTorch .bin).
+          pip install "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
+          pip install "transformers>=4.40,<5" numpy "huggingface_hub[cli]"
+
+      - name: Clona whisper.cpp i openai/whisper
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git
+          git clone --depth 1 https://github.com/openai/whisper.git openai-whisper
+
+      - name: Descarrega el model de Hugging Face
+        run: |
+          # El nou CLI `hf` (huggingface_hub >= 1.x) interpreta els patrons
+          # extra després de --exclude com a noms de fitxer explícits, cosa
+          # que feia que no es baixés res ("Fetching 0 files"). Aquest repo
+          # només té fitxers PyTorch, així que baixem-ho tot directament.
+          hf download projecte-aina/whisper-large-v3-ca-3catparla \
+            --local-dir hf-model
+          ls -lh hf-model
+
+      - name: Converteix a ggml (f16)
+        run: |
+          mkdir -p out
+          python whisper.cpp/models/convert-h5-to-ggml.py ./hf-model ./openai-whisper ./out
+          ls -lh out
+
+      - name: Compila l'eina de quantització
+        run: |
+          cmake -S whisper.cpp -B whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build whisper.cpp/build --target whisper-quantize --config Release -j
+
+      - name: Quantitza (q5_0 i q8_0)
+        run: |
+          QUANTIZE=$(find whisper.cpp/build -name whisper-quantize -type f | head -n1)
+          echo "Eina de quantització: $QUANTIZE"
+          "$QUANTIZE" out/ggml-model.bin out/ggml-large-v3-ca-3catparla-q5_0.bin q5_0
+          "$QUANTIZE" out/ggml-model.bin out/ggml-large-v3-ca-3catparla-q8_0.bin q8_0
+          ls -lh out
+
+      - name: Publica els models a la release d'aquest repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "Models de transcripció" \
+              --notes "Models Whisper afinats per al català (3CatParla) convertits a ggml."
+          fi
+          gh release upload "$TAG" \
+            out/ggml-large-v3-ca-3catparla-q5_0.bin \
+            out/ggml-large-v3-ca-3catparla-q8_0.bin \
+            --clobber
